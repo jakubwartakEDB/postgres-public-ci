@@ -814,7 +814,9 @@ PostgreSQL documentation
         which usually makes the backup faster.  This option disables the
         preallocation, so that files grow as data is written to them.  That
         can be useful on file systems where preallocation is slow or
-        otherwise undesirable.  The same effect can be achieved by setting
+        otherwise undesirable.  Note that
+        <option>--transfer-mode=io_uring</option> can be considerably slower
+        without preallocation.  The same effect can be achieved by setting
         the environment variable <envar>PG_BASEBACKUP_NO_FALLOCATE</envar>.
        </para>
       </listitem>
