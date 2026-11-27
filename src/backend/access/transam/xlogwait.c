@@ -377,6 +377,32 @@ WaitLSNWakeup(WaitLSNType lsnType, XLogRecPtr currentLSN)
 }
 
 /*
+ * Wake up the all the standby replay, write and flush waiters for currentLSN.
+ *
+ * Speedy variant: use just single memory barrier for read (e.g. single "lock"
+ * x86 instruction) rather than three as it would happen with three
+ * (WAIT_LSN_TYPE_COUNT) separate WaitLSNWakeup() calls.
+ */
+void
+WaitLSNWakeupStandby(XLogRecPtr currentLSN)
+{
+	if (!XLogRecPtrIsValid(currentLSN))
+		return;
+
+	/* Pairs with pg_atomic_write_membarrier_u64() in updateMinWaitedLSN(). */
+	pg_memory_barrier();
+
+	if (pg_atomic_read_u64(&waitLSNState->minWaitedLSN[WAIT_LSN_TYPE_STANDBY_REPLAY]) <= currentLSN)
+		wakeupWaiters(WAIT_LSN_TYPE_STANDBY_REPLAY, currentLSN);
+
+	if (pg_atomic_read_u64(&waitLSNState->minWaitedLSN[WAIT_LSN_TYPE_STANDBY_WRITE]) <= currentLSN)
+		wakeupWaiters(WAIT_LSN_TYPE_STANDBY_WRITE, currentLSN);
+
+	if (pg_atomic_read_u64(&waitLSNState->minWaitedLSN[WAIT_LSN_TYPE_STANDBY_FLUSH]) <= currentLSN)
+		wakeupWaiters(WAIT_LSN_TYPE_STANDBY_FLUSH, currentLSN);
+}
+
+/*
  * Clean up any LSN wait state for the current process.
  */
 void
