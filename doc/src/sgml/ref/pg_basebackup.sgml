@@ -680,6 +680,14 @@ PostgreSQL documentation
         When set to <literal>no_io_uring</literal>, which is the default
         everywhere else, regular buffered writes are always used.
        </para>
+       <para>
+        Using <literal>io_uring</literal> when the backup is written to a
+        <acronym>FUSE</acronym> file system (especially operating in direct I/O
+        mode) is not recommended as it may silently corrupt the backup.  Before
+        adopting such setup ensure in-depth testing (for example with
+        <xref linkend="app-pgverifybackup"/>) or consider using the
+        <literal>no_io_uring</literal> mode.
+       </para>
       </listitem>
      </varlistentry>
 
@@ -813,11 +821,13 @@ PostgreSQL documentation
         for the files it writes to using <function>posix_fallocate()</function>,
         which usually makes the backup faster.  This option disables the
         preallocation, so that files grow as data is written to them.  That
-        can be useful on file systems where preallocation is slow or
-        otherwise undesirable.  Note that
-        <option>--transfer-mode=io_uring</option> can be considerably slower
-        without preallocation.  The same effect can be achieved by setting
-        the environment variable <envar>PG_BASEBACKUP_NO_FALLOCATE</envar>.
+        can be useful on file systems where preallocation is slow or unsupported
+        (e.g. NFSv3, but it works on NFSv4.2) or otherwise undesirable (e.g. on
+        BTRFS where it disarms in-line compression).  Note that
+        <option>--transfer-mode=io_uring</option> can be considerably slower without
+        preallocation.  The same effect can be
+        achieved by setting the environment variable
+        <envar>PG_BASEBACKUP_NO_FALLOCATE</envar>.
        </para>
       </listitem>
      </varlistentry>

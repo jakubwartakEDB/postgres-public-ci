@@ -54,8 +54,9 @@ typedef struct dio_writer
 								 * DIO_BUFSZ */
 	bool		busy[DIO_NBUF]; /* is buffer in flight? */
 	size_t		buflen[DIO_NBUF];	/* bytes submitted for in-flight buffer */
-	int			fd;				/* DIO fd: if fd > 0 then it's active, -1
-								 * otherwise */
+	pgoff_t		bufoff[DIO_NBUF];	/* file offset of in-flight buffer */
+	size_t		bufdone[DIO_NBUF];	/* bytes of in-flight buffer already written */
+	int			fd;				/* DIO fd: if < -1 then it's inactive */
 	const char *filename;		/* for error handling */
 	pgoff_t		offset;			/* offset of the next write */
 	pgoff_t		written;		/* bytes written */
@@ -135,6 +136,8 @@ static bool dio_writer_start(dio_writer *dw, const char *filename,
 static void dio_writer_write(dio_writer *dw, const char *data, int len);
 static void dio_writer_finish(dio_writer *dw);
 static void dio_writer_destroy(dio_writer *dw);
+static void dio_prep_write(dio_writer *dw, int idx);
+static void dio_flush_sq(dio_writer *dw);
 #endif
 
 static const astreamer_ops astreamer_extractor_ops = {
@@ -603,7 +606,16 @@ preallocate_file(int fd, const char *filename, pgoff_t offset, pgoff_t len)
 {
 	int			rc;
 
-	rc = posix_fallocate(fd, offset, len);
+	/*
+	 * Can be interrupted by a signal on some filesystems where glibc's
+	 * slow fallback kicks in (e.g. NFSv3), so try to handle retries if
+	 * possible.
+	 */
+	do
+	{
+		rc = posix_fallocate(fd, offset, len);
+	} while (rc == EINTR);
+
 	if (rc == 0)
 		return true;
 
@@ -631,6 +643,10 @@ write_file_range(int fd, const char *filename, const char *data, int len)
 		written = write(fd, data, len);
 		if (written <= 0)
 		{
+			/* nothing was written, so it is safe to simply try again */
+			if (written < 0 && errno == EINTR)
+				continue;
+
 			if (errno == 0)
 				errno = ENOSPC;
 			pg_fatal("could not write to file \"%s\": %m", filename);
@@ -689,7 +705,15 @@ dio_wait_one(dio_writer *dw)
 	int			ret;
 	struct io_uring_cqe *cqe;
 
-	ret = io_uring_wait_cqe(&dw->ring, &cqe);
+	/*
+	 * Try to gracefully restart io_uring_enter(2) as it may happen with
+	 * SIGSTOP/CONT/CHLD.
+	 */
+	do
+	{
+		ret = io_uring_wait_cqe(&dw->ring, &cqe);
+	} while (ret == -EINTR);
+
 	if (ret < 0)
 	{
 		errno = -ret;
@@ -697,22 +721,81 @@ dio_wait_one(dio_writer *dw)
 	}
 
 	idx = (int) io_uring_cqe_get_data64(cqe);
+
+	/*
+	 * Not only wait could be interrupted, but write could be interrupted too.
+	 * The buffer is still intact and marked busy, so just queue the same
+	 * write again.
+	 */
+	if (cqe->res == -EINTR)
+	{
+		io_uring_cqe_seen(&dw->ring, cqe);
+		dio_prep_write(dw, idx);
+		dio_flush_sq(dw);
+		return;
+	}
+
 	if (cqe->res < 0)
 	{
 		errno = -cqe->res;
 		pg_fatal("could not write to file \"%s\": %m", dw->filename);
 	}
 
-	if ((size_t) cqe->res != dw->buflen[idx])
+	/* Have we written everything we had hoped for ? */
+	if ((size_t) cqe->res != dw->buflen[idx] - dw->bufdone[idx])
 	{
-		/* short write? */
-		errno = ENOSPC;
-		pg_fatal("could not write to file \"%s\": %m", dw->filename);
+		size_t		done;
+
+		/*
+		 * Short write. Just like in write_file_range() does for buffered writes,
+		 * we re-queue the remaining part again. It will get written or we'll
+		 * get real error reason.
+		 *
+		 * However DIO needs the proper buffer aligment even in case of retries,
+		 * so continue from the last aligned buffer (it may overwrite, shouldn't
+		 * cause any issues).
+		 */
+		done = TYPEALIGN_DOWN(DIO_ALIGN, dw->bufdone[idx] + (size_t) cqe->res);
+		if (done == dw->bufdone[idx])
+		{
+			errno = ENOSPC;
+			pg_fatal("could not write to file \"%s\": %m", dw->filename);
+		}
+
+		/* set bufdone to non-zero only when continuing after a short write */
+		dw->bufdone[idx] = done;
+
+		io_uring_cqe_seen(&dw->ring, cqe);
+		dio_prep_write(dw, idx);
+		dio_flush_sq(dw);
+		return;
 	}
 
 	io_uring_cqe_seen(&dw->ring, cqe);
 	dw->busy[idx] = false;
 	dw->inflight--;
+}
+
+/*
+ * Prepare SQE for writing buffer 'idx' (using buflen[], bufoff[] and
+ * bufdone[]). It is not submitted to the kernel here, see dio_flush_sq().
+ */
+static void
+dio_prep_write(dio_writer *dw, int idx)
+{
+	struct io_uring_sqe *sqe;
+
+	sqe = io_uring_get_sqe(&dw->ring);
+	/* this should never happen? liburing/examples uses abort/asserts for this */
+	if (sqe == NULL)
+		pg_fatal("io_uring submission queue full: %m");
+
+	io_uring_prep_write(sqe, dw->fd,
+						dw->pool + (size_t) idx * DIO_BUFSZ + dw->bufdone[idx],
+						dw->buflen[idx] - dw->bufdone[idx],
+						dw->bufoff[idx] + dw->bufdone[idx]);
+	io_uring_sqe_set_data64(sqe, idx);
+	dw->unsubmitted++;
 }
 
 /*
@@ -727,7 +810,12 @@ dio_flush_sq(dio_writer *dw)
 	if (dw->unsubmitted == 0)
 		return;
 
-	ret = io_uring_submit(&dw->ring);
+	/* See dio_wait_one() for why we need to retry on EINTR */
+	do
+	{
+		ret = io_uring_submit(&dw->ring);
+	} while (ret == -EINTR);
+
 	if (ret < 0)
 	{
 		errno = -ret;
@@ -821,8 +909,6 @@ dio_fallocate(dio_writer *dw, pgoff_t end)
 static void
 dio_submit(dio_writer *dw, int idx, size_t len)
 {
-	struct io_uring_sqe *sqe;
-
 	/*
 	 * Keep the allocation ahead of the write cursor.  This is no-op when the
 	 * file was already preallocated to its final size at open() time (plain
@@ -830,20 +916,13 @@ dio_submit(dio_writer *dw, int idx, size_t len)
 	 */
 	dio_fallocate(dw, dw->offset + len);
 
-	sqe = io_uring_get_sqe(&dw->ring);
-	/* this should never happen? liburing/examples uses abort/asserts for this */
-	if (sqe == NULL)
-		pg_fatal("io_uring submission queue full: %m");
-
-	io_uring_prep_write(sqe, dw->fd,
-						dw->pool + (size_t) idx * DIO_BUFSZ,
-						len, dw->offset);
-	io_uring_sqe_set_data64(sqe, idx);
-
 	dw->buflen[idx] = len;
+	dw->bufoff[idx] = dw->offset;
+	dw->bufdone[idx] = 0; /* first write, so not short write */
+	dio_prep_write(dw, idx);
+
 	dw->offset += len;
 	dw->inflight++;
-	dw->unsubmitted++;
 
 	if (dw->unsubmitted >= DIO_SUBMIT_BATCH)
 		dio_flush_sq(dw);
